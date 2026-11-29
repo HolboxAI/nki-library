@@ -276,14 +276,20 @@ def run_standalone_trn2(
     configure_standalone_runtime()
     cache_env_keys = (
         "NKI_DISABLE_TRACE_CACHE",
+        "NKI_ENABLE_TRACE_CACHE",
         "NKI_TRACE_CACHE_URL",
         "NKI_TRACE_CACHE_ROOTS",
+        "NKI_TRACE_CACHE_VERBOSE",
+        "NKI_TRACE_CACHE_DEBUG",
         "TORCH_NEURONX_HLO_CACHE_DIR",
         "TORCH_NEURONX_NEFF_CACHE_DIR",
         "TORCH_NEURONX_NEFF_LOCAL_CACHE_DIR",
+        "TORCH_NEURONX_DEBUG_DIR",
+        "TORCH_NEURONX_PRESERVE_COMPILATION_ARTIFACTS",
         "TORCHINDUCTOR_CACHE_DIR",
         "NEURON_COMPILE_CACHE_URL",
         "TORCH_CACHING_PRECOMPILE",
+        "NEURON_CC_FLAGS",
     )
     print("[trn2-cache-env]", {k: os.environ.get(k) for k in cache_env_keys})
     import libtorch_neuronx_lite  # noqa: F401  # registers neuron device + compiler backend
