@@ -400,3 +400,464 @@ def test_full_projected_4head_bf16_reference_overwrite_control_at_16385():
     )
     assert ref_intact.shape == (hidden,)
     assert float(np.max(np.abs(ref_intact - ref_overwritten))) > 0.5
+
+
+def test_full_projected_4head_bf16_reference_broken_resize_control_at_2050():
+    """Verify full 4-head 4096-dim BF16 reference reproduces broken-resize sensitivity at mcl=2050."""
+    import numpy as np
+
+    trn2_path = NKI_ROOT / "test" / "integration" / "nkilib" / "core" / "attention" / "test_dynamic_fa_boundaries_trn2.py"
+    spec = importlib.util.spec_from_file_location("trn2_boundaries", trn2_path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec is not None and spec.loader is not None
+    spec.loader.exec_module(mod)
+
+    def trunc_bf16(x: np.ndarray) -> np.ndarray:
+        u = x.astype(np.float32).view(np.uint32)
+        u = (u + 0x7FFF + ((u >> 16) & 1)) & 0xFFFF0000
+        return u.view(np.float32)
+
+    s_ctx, batch, block_len, d_head, q_heads, hidden, tile = 16384, 8, 32, 128, 4, 4096, 2048
+    rng = np.random.default_rng(1234)
+    total_blocks = batch * (s_ctx // block_len) + 64
+    k_np = rng.normal(0, 0.25, size=(total_blocks, block_len, d_head)).astype(np.float32)
+    v_np = rng.normal(0, 0.25, size=(total_blocks, block_len, d_head)).astype(np.float32)
+    bt, _ = mod.make_shuffled_block_table(batch, s_ctx, block_len, num_physical_blocks=total_blocks, seed=17)
+    w_qkv = trunc_bf16(rng.normal(0, 0.05, size=(hidden, (q_heads + 2) * d_head)).astype(np.float32))
+    w_out = trunc_bf16(rng.normal(0, 0.05, size=(q_heads * d_head, hidden)).astype(np.float32))
+    x_bf16 = trunc_bf16(rng.normal(0, 0.25, size=(batch, 1, hidden)).astype(np.float32))[0, 0]
+
+    q_target = x_bf16 @ w_qkv[:, :d_head]
+    mod.inject_omitted_token_needle(
+        {"active_blocks_table": bt, "K_cache": k_np, "V_cache": v_np},
+        target_row=0,
+        omitted_pos=2048,
+        block_len=block_len,
+        d_head=d_head,
+        q_target=q_target,
+        w_out_head0=w_out[:d_head, :],
+    )
+    k_bf16 = trunc_bf16(k_np)
+    v_bf16 = trunc_bf16(v_np)
+    bt_broken = mod.make_broken_resize_block_table_row(bt[0], tile, block_len)
+
+    # At mcl=2048 and 2049, all prior tokens lie in tile 0 (0..2047), so intact and broken-resize agree.
+    for unaffected_pos in (2047, 2048):
+        ref_a = mod.compute_full_projected_bf16_reference_row0(
+            x_bf16=x_bf16,
+            w_qkv_bf16=w_qkv,
+            w_out_bf16=w_out,
+            bt_row=bt[0],
+            k_bf16=k_bf16,
+            v_bf16=v_bf16,
+            pos_id=unaffected_pos,
+            q_heads=q_heads,
+            d_head=d_head,
+            block_len=block_len,
+        )
+        ref_b = mod.compute_full_projected_bf16_reference_row0(
+            x_bf16=x_bf16,
+            w_qkv_bf16=w_qkv,
+            w_out_bf16=w_out,
+            bt_row=bt_broken,
+            k_bf16=k_bf16,
+            v_bf16=v_bf16,
+            pos_id=unaffected_pos,
+            q_heads=q_heads,
+            d_head=d_head,
+            block_len=block_len,
+        )
+        assert float(np.max(np.abs(ref_a - ref_b))) == 0.0
+
+    # At mcl=2050 (pos_id=2049, omitted_pos=2048), tile 1 reads block 0 instead of block 64.
+    ref_intact_2050 = mod.compute_full_projected_bf16_reference_row0(
+        x_bf16=x_bf16,
+        w_qkv_bf16=w_qkv,
+        w_out_bf16=w_out,
+        bt_row=bt[0],
+        k_bf16=k_bf16,
+        v_bf16=v_bf16,
+        pos_id=2049,
+        q_heads=q_heads,
+        d_head=d_head,
+        block_len=block_len,
+    )
+    ref_broken_2050 = mod.compute_full_projected_bf16_reference_row0(
+        x_bf16=x_bf16,
+        w_qkv_bf16=w_qkv,
+        w_out_bf16=w_out,
+        bt_row=bt_broken,
+        k_bf16=k_bf16,
+        v_bf16=v_bf16,
+        pos_id=2049,
+        q_heads=q_heads,
+        d_head=d_head,
+        block_len=block_len,
+    )
+    assert float(np.max(np.abs(ref_intact_2050 - ref_broken_2050))) > 1.0
+
+
+def _install_nki_simulator(monkeypatch):
+    """Install a minimal NKI tensor/ISA simulator modeling strided access patterns and scalar_offset."""
+    import math as _math
+    import types
+    import numpy as np
+
+    class SimNkiTensor:
+        def __init__(self, backing, pattern, offset=0, dtype=np.int32, scalar_offset=None, indirect_dim=0, buffer="sbuf"):
+            self.backing = backing
+            self.pattern = [[int(s), int(c)] for s, c in pattern]
+            self.offset = int(offset)
+            self.dtype = np.dtype(dtype)
+            self.scalar_offset = scalar_offset
+            self.indirect_dim = int(indirect_dim)
+            self.buffer = buffer
+
+        @property
+        def shape(self):
+            return tuple(c for _, c in self.pattern)
+
+        def get_pattern(self):
+            return [[s, c] for s, c in self.pattern]
+
+        def slice(self, dim, start=0, end=None):
+            if dim < 0:
+                dim += len(self.pattern)
+            stride, count = self.pattern[dim]
+            end = count if end is None else int(end)
+            start = int(start)
+            new_pat = self.get_pattern()
+            new_pat[dim] = [stride, end - start]
+            return SimNkiTensor(self.backing, new_pat, self.offset + start * stride, self.dtype, buffer=self.buffer)
+
+        def __getitem__(self, key):
+            if not isinstance(key, tuple):
+                key = (key,)
+            cur = self
+            for dim, item in enumerate(key):
+                if isinstance(item, slice):
+                    s = 0 if item.start is None else item.start
+                    e = cur.shape[dim] if item.stop is None else item.stop
+                    cur = cur.slice(dim, s, e)
+                else:
+                    raise TypeError(f"Unsupported key element {item!r}")
+            return cur
+
+        def expand_dim(self, dim):
+            new_pat = self.get_pattern()
+            new_pat.insert(dim, [0, 1])
+            return SimNkiTensor(self.backing, new_pat, self.offset, self.dtype, buffer=self.buffer)
+
+        def broadcast(self, dim, size):
+            new_pat = self.get_pattern()
+            if new_pat[dim][0] != 0:
+                raise ValueError(f"Cannot broadcast non-zero stride dim {dim}: {new_pat}")
+            new_pat[dim] = [0, int(size)]
+            return SimNkiTensor(self.backing, new_pat, self.offset, self.dtype, buffer=self.buffer)
+
+        def permute(self, order):
+            new_pat = [self.pattern[i][:] for i in order]
+            return SimNkiTensor(self.backing, new_pat, self.offset, self.dtype, buffer=self.buffer)
+
+        def reshape_dim(self, dim, new_shape):
+            stride, count = self.pattern[dim]
+            if int(_math.prod(new_shape)) != count:
+                raise ValueError(f"Cannot reshape dim {dim} size {count} into {new_shape}")
+            subs = []
+            rem = count
+            for d in new_shape:
+                rem //= int(d)
+                subs.append([stride * rem, int(d)])
+            new_pat = self.get_pattern()
+            new_pat[dim : dim + 1] = subs
+            return SimNkiTensor(self.backing, new_pat, self.offset, self.dtype, buffer=self.buffer)
+
+        def reshape(self, new_shape):
+            # Collapse only when underlying view is contiguous.
+            arr = self.read_array()
+            new_strides = []
+            rem = int(_math.prod(new_shape))
+            for d in new_shape:
+                rem //= int(d)
+                new_strides.append([rem, int(d)])
+            if self.offset == 0 and self.pattern == _contig_pattern(self.shape):
+                return SimNkiTensor(self.backing, new_strides, 0, self.dtype, buffer=self.buffer)
+            flat = np.array(arr, dtype=self.dtype).reshape(-1)
+            return SimNkiTensor(flat, new_strides, 0, self.dtype, buffer=self.buffer)
+
+        def ap(self, pattern, offset=None, scalar_offset=None, indirect_dim=0):
+            eff_offset = self.offset if offset is None else int(offset)
+            return SimNkiTensor(
+                self.backing,
+                pattern,
+                eff_offset,
+                self.dtype,
+                scalar_offset=scalar_offset,
+                indirect_dim=indirect_dim,
+                buffer=self.buffer,
+            )
+
+        def _linear_indices(self):
+            eff_offset = self.offset
+            if self.scalar_offset is not None:
+                dyn = int(self.scalar_offset.read_array().reshape(-1)[0])
+                eff_offset += dyn * self.pattern[self.indirect_dim][0]
+            grids = [np.arange(c, dtype=np.int64) * s for s, c in self.pattern]
+            idx = np.zeros(self.shape, dtype=np.int64) + eff_offset
+            for d, g in enumerate(grids):
+                bshape = [1] * len(self.shape)
+                bshape[d] = len(g)
+                idx = idx + g.reshape(bshape)
+            return idx
+
+        def read_array(self):
+            idx = self._linear_indices()
+            if int(idx.min()) < 0 or int(idx.max()) >= self.backing.size:
+                raise IndexError(f"DMA access out of bounds [{idx.min()}..{idx.max()}] vs size={self.backing.size}")
+            return self.backing[idx].astype(self.dtype, copy=False)
+
+        def write_array(self, val):
+            idx = self._linear_indices()
+            arr = np.asarray(val).reshape(self.shape).astype(self.dtype)
+            self.backing[idx] = arr
+
+    def _contig_pattern(shape):
+        pat = []
+        stride = 1
+        for d in reversed(shape):
+            pat.append([stride, int(d)])
+            stride *= int(d)
+        pat.reverse()
+        return pat
+
+    def _make_tensor(shape, dtype=np.int32, buffer="sbuf", init_arr=None):
+        arr = np.zeros(int(_math.prod(shape)), dtype=dtype) if init_arr is None else np.asarray(init_arr, dtype=dtype).reshape(-1).copy()
+        return SimNkiTensor(arr, _contig_pattern(shape), offset=0, dtype=dtype, buffer=buffer)
+
+    def _eval_op(op, a, b):
+        if op == "add":
+            return a + b
+        if op == "multiply":
+            return a * b
+        if op == "right_shift":
+            return a >> b
+        raise ValueError(f"Unsupported op {op!r}")
+
+    class _SimModule(types.ModuleType):
+        def __getattr__(self, item):
+            return item
+
+    nl = _SimModule("nki.language")
+    nl.NkiTensor = SimNkiTensor
+    nl.NKIObject = object
+    nl.sbuf = "sbuf"
+    nl.psum = "psum"
+    nl.shared_hbm = "shared_hbm"
+    nl.int32 = np.int32
+    nl.uint32 = np.uint32
+    nl.int16 = np.int16
+    nl.uint16 = np.uint16
+    nl.int8 = np.int8
+    nl.uint8 = np.uint8
+    nl.float32 = np.float32
+    nl.float16 = np.float16
+    nl.bfloat16 = np.float32
+    nl.bool_ = np.bool_
+    nl.tile_size = types.SimpleNamespace(pmax=128, psum_fmax=512, psum_num_banks=8)
+    nl.add = "add"
+    nl.multiply = "multiply"
+    nl.right_shift = "right_shift"
+    nl.maximum = "maximum"
+    nl.minimum = "minimum"
+    nl.ds = lambda start, size: slice(int(start), int(start) + int(size))
+    nl.ndarray = (
+        lambda shape, dtype=np.float32, buffer="sbuf", align=None, address=None: _make_tensor(
+            shape, dtype=dtype, buffer=buffer
+        )
+    )
+
+    nisa = _SimModule("nki.isa")
+    nisa.oob_mode = types.SimpleNamespace(skip="skip")
+    nisa.vector_engine = "vector"
+    nisa.scalar_engine = "scalar"
+
+    def _dma_copy(dst=None, src=None, name=None, **_kwargs):
+        data = src.read_array()
+        # NKI matches partition counts and flattens free dims when broadcast dims differ (e.g. (128,1,F,B) -> (128,F,B)).
+        dst.write_array(data.reshape(dst.shape))
+
+    def _tensor_copy(dst=None, src=None, **_kwargs):
+        dst.write_array(src.read_array().reshape(dst.shape))
+
+    def _tensor_scalar(dst=None, data=None, op0=None, operand0=None, **_kwargs):
+        val = _eval_op(op0, data.read_array(), operand0)
+        dst.write_array(val)
+
+    def _scalar_tensor_tensor(dst=None, data=None, op0=None, operand0=None, op1=None, operand1=None, **_kwargs):
+        d = data.read_array().astype(dst.dtype)
+        v1 = _eval_op(op0, d, operand0)
+        v2 = _eval_op(op1, v1, operand1.read_array().astype(dst.dtype))
+        dst.write_array(v2)
+
+    def _iota(dst=None, pattern=None, offset=0, **_kwargs):
+        stride, count = pattern[0]
+        vals = np.arange(count, dtype=dst.dtype) * stride + offset
+        dst.write_array(np.broadcast_to(vals, dst.shape))
+
+    def _nc_transpose(dst=None, src=None):
+        dst.write_array(src.read_array().T)
+
+    nisa.dma_copy = _dma_copy
+    nisa.tensor_copy = _tensor_copy
+    nisa.tensor_scalar = _tensor_scalar
+    nisa.scalar_tensor_tensor = _scalar_tensor_tensor
+    nisa.iota = _iota
+    nisa.nc_transpose = _nc_transpose
+
+    nki = types.ModuleType("nki")
+    nki.jit = lambda fn=None, **_kw: fn if fn is not None else (lambda f: f)
+    nki.language = nl
+    nki.isa = nisa
+
+    monkeypatch.setitem(sys.modules, "nki", nki)
+    monkeypatch.setitem(sys.modules, "nki.language", nl)
+    monkeypatch.setitem(sys.modules, "nki.isa", nisa)
+    monkeypatch.syspath_prepend(str(NKI_ROOT / "src" / "nkilib_src"))
+
+    class SimSbufManager:
+        def open_scope(self, **_kw):
+            pass
+
+        def close_scope(self):
+            pass
+
+        def is_auto_alloc(self):
+            return True
+
+        def alloc_stack(self, shape, dtype=np.float32, buffer="sbuf", align=None):
+            return _make_tensor(shape, dtype=dtype, buffer=buffer)
+
+    # `utils/allocator.py` uses Python 3.10 `int | None` syntax at import time; provide
+    # a minimal `nkilib.core.utils.allocator` module so Python 3.9 can import real `attention_tkg`.
+    alloc_mod = types.ModuleType("nkilib.core.utils.allocator")
+    alloc_mod.SbufManager = SimSbufManager
+    alloc_mod.sizeinbytes = lambda dtype: int(np.dtype(dtype).itemsize)
+    monkeypatch.setitem(sys.modules, "nkilib.core.utils.allocator", alloc_mod)
+
+    return nki, nl, nisa, SimSbufManager, _make_tensor
+
+
+def test_load_and_reshape_active_blk_table_dynamic_dma_matches_static_across_resizes(monkeypatch):
+    """Run real `_load_and_reshape_active_blk_table` under DMA simulator across resize factors & NCs."""
+    import random
+    import types
+    import numpy as np
+
+    _, nl, _, SimSbufManager, make_tensor = _install_nki_simulator(monkeypatch)
+    for mod_name in ("nkilib.core.attention.attention_tkg", "nkilib.core.attention.attention_tkg_utils"):
+        monkeypatch.delitem(sys.modules, mod_name, raising=False)
+    from nkilib.core.attention import attention_tkg
+
+    TC = types.SimpleNamespace(p_max=128, psum_b_max=8, psum_f_max_bytes=2048)
+
+    configs = [
+        # (resize_factor, tile_s_prior, orig_block_len, s_ctx, bs_total, bs_per_nc, batch_start, sprior_n_prgs, sprior_prg_ids)
+        (2, 2048, 32, 16384, 8, 8, 0, 2, (0, 1)),
+        (2, 2048, 32, 16384, 32, 16, 0, 1, (0,)),
+        (2, 2048, 32, 16384, 32, 16, 16, 1, (0,)),  # Batch-sharded NC1: non-zero batch_start
+        (4, 1024, 32, 16384, 8, 8, 0, 2, (0, 1)),
+        (1, 4096, 32, 16384, 32, 16, 16, 1, (0,)),  # Non-resized control
+    ]
+    for resize_factor, tile_s_prior, orig_block_len, s_ctx, bs_total, bs_per_nc, batch_start, sprior_n_prgs, prg_ids in configs:
+        orig_blks_per_batch = s_ctx // orig_block_len
+        reduced_blks_per_batch = orig_blks_per_batch * resize_factor
+        perm = list(range(bs_total * orig_blks_per_batch + 37))
+        random.Random(101 + bs_total + resize_factor).shuffle(perm)
+        bt_np = np.array(perm[: bs_total * orig_blks_per_batch], dtype=np.int32).reshape(bs_total, orig_blks_per_batch)
+        bt_tensor = make_tensor(bt_np.shape, dtype=nl.int32, buffer=nl.shared_hbm, init_arr=bt_np)
+
+        reduced_block_len = orig_block_len // resize_factor
+        fold_s_prior = reduced_block_len * TC.p_max
+        num_folds_total = tile_s_prior // fold_s_prior
+        s_prior_per_nc = s_ctx // sprior_n_prgs
+        interleaved = sprior_n_prgs == 2
+        num_tiles_per_nc = s_prior_per_nc // tile_s_prior
+
+        for sprior_prg_id in prg_ids:
+            for tile_idx in range(num_tiles_per_nc):
+                tile_offset = (
+                    (2 * tile_idx + sprior_prg_id) * tile_s_prior
+                    if interleaved
+                    else tile_idx * tile_s_prior
+                )
+                dyn_offset_sb = make_tensor((1, 1), dtype=nl.int32, init_arr=np.array([[tile_offset]], dtype=np.int32))
+                static_atp = types.SimpleNamespace(
+                    blk_cache_resize_factor=resize_factor,
+                    sprior_n_prgs=sprior_n_prgs,
+                    sprior_prg_id=sprior_prg_id,
+                    block_len=reduced_block_len,
+                    bs=bs_per_nc,
+                    s_prior=s_prior_per_nc,
+                    use_dma_transpose=False,
+                    use_v_dma_skipping=True,
+                )
+                dyn_atp = types.SimpleNamespace(**vars(static_atp))
+                static_bufs = types.SimpleNamespace(DBG_ACTIVE_TABLE=None, active_blocks_sb=None)
+                dyn_bufs = types.SimpleNamespace(DBG_ACTIVE_TABLE=None, active_blocks_sb=None)
+                btc = types.SimpleNamespace(global_batch_offset=batch_start, batch_tile_idx=0)
+
+                attention_tkg._load_and_reshape_active_blk_table(
+                    bt_tensor,
+                    static_atp,
+                    SimSbufManager(),
+                    static_bufs,
+                    btc,
+                    types.SimpleNamespace(
+                        fa_tile_idx=tile_idx,
+                        tile_s_prior=tile_s_prior,
+                        tile_offset=tile_offset,
+                        dynamic_tile_offset_sbuf=None,
+                    ),
+                )
+                attention_tkg._load_and_reshape_active_blk_table(
+                    bt_tensor,
+                    dyn_atp,
+                    SimSbufManager(),
+                    dyn_bufs,
+                    btc,
+                    types.SimpleNamespace(
+                        fa_tile_idx=tile_idx,
+                        tile_s_prior=tile_s_prior,
+                        tile_offset=0,
+                        dynamic_tile_offset_sbuf=dyn_offset_sb,
+                    ),
+                )
+
+                static_sb = static_bufs.active_blocks_sb.read_array()
+                dyn_sb = dyn_bufs.active_blocks_sb.read_array()
+                assert np.array_equal(dyn_sb, static_sb), (
+                    f"Mismatch for resize={resize_factor}, prg={sprior_prg_id}, batch_start={batch_start}, tile_offset={tile_offset}"
+                )
+
+                # Independently verify exact physical sub-block IDs for every batch row and fold.
+                sub_start = (tile_offset // fold_s_prior) * TC.p_max
+                for b_rel in range(bs_per_nc):
+                    b_abs = batch_start + b_rel
+                    expanded_row = bt_np[b_abs, :, None] * resize_factor + np.arange(resize_factor)[None, :]
+                    expanded_row = expanded_row.reshape(reduced_blks_per_batch)
+                    for f_rel in range(num_folds_total):
+                        col = b_rel * num_folds_total + f_rel
+                        expected_col = expanded_row[sub_start + f_rel * TC.p_max : sub_start + (f_rel + 1) * TC.p_max]
+                        assert np.array_equal(dyn_sb[:, col], expected_col)
+
+    # Confirm the simulator catches the indirect_dim=0 vs indirect_dim=1 bug on 2D [batch, orig_blks].
+    bt_2d = np.arange(32 * 512, dtype=np.int32).reshape(32, 512)
+    bt_sim = make_tensor(bt_2d.shape, dtype=nl.int32, buffer=nl.shared_hbm, init_arr=bt_2d)
+    row_slice = bt_sim.slice(0, 16, 32).slice(1, 0, 64)
+    offset_64 = make_tensor((1, 1), dtype=nl.int32, init_arr=np.array([[64]], dtype=np.int32))
+    good_src = row_slice.ap(pattern=row_slice.get_pattern(), scalar_offset=offset_64, indirect_dim=1)
+    assert np.array_equal(good_src.read_array(), bt_2d[16:32, 64:128])
+    bad_src = row_slice.ap(pattern=row_slice.get_pattern(), scalar_offset=offset_64, indirect_dim=0)
+    with pytest.raises(IndexError, match="out of bounds"):
+        bad_src.read_array()
+

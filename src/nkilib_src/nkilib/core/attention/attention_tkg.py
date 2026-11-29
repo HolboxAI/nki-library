@@ -5384,6 +5384,21 @@ def _load_and_reshape_active_blk_table(
         orig_blk_end = (fold_start + num_folds_this_tile) * TC.p_max // resize_factor
         orig_blks_this_tile = orig_blk_end - orig_blk_start
 
+        dynamic_orig_blk_offset = None
+        if is_dynamic:
+            kernel_assert(
+                TC.p_max % resize_factor == 0,
+                f"Dynamic FA block resize requires p_max ({TC.p_max}) divisible by resize_factor ({resize_factor}).",
+            )
+            orig_blks_per_fold = TC.p_max // resize_factor
+            dynamic_orig_blk_offset = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
+            nisa.tensor_scalar(
+                dst=dynamic_orig_blk_offset,
+                data=dynamic_fold_start_sbuf,
+                op0=nl.multiply,
+                operand0=orig_blks_per_fold,
+            )
+
         # tile_offset is always global for block KV, so orig_blk indices are global.
 
         active_blk_table_sb = sbm.alloc_stack(
@@ -5407,9 +5422,19 @@ def _load_and_reshape_active_blk_table(
                 .slice(0, start=batch_start + batch_offset, end=batch_start + batch_offset + cur_batch_chunk_sz)
                 .slice(1, start=orig_blk_start, end=orig_blk_end)
             )
+            if is_dynamic:
+                # `active_blk_table_slice` has shape [batch, orig_blks], so dim 1 is the block axis
+                # (stride 1); omitting `offset` preserves each batch row's starting offset.
+                active_blk_table_src = active_blk_table_slice.ap(
+                    pattern=active_blk_table_slice.get_pattern(),
+                    scalar_offset=dynamic_orig_blk_offset,
+                    indirect_dim=1,
+                )
+            else:
+                active_blk_table_src = active_blk_table_slice
             nisa.dma_copy(
                 dst=active_blk_pre_reshape,
-                src=active_blk_table_slice,
+                src=active_blk_table_src,
                 name=f"active_blk_table_load_pre_reshape_fa{fa_ctx.fa_tile_idx}_bt{btc.batch_tile_idx}_b{batch_offset}",
             )
 

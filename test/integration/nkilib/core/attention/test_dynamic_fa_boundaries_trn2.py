@@ -159,6 +159,14 @@ def compute_full_projected_bf16_reference_row0(
     return ctx @ w_out_bf16.astype(np.float32)
 
 
+def make_broken_resize_block_table_row(bt_row: np.ndarray, tile_size: int, block_len: int) -> np.ndarray:
+    """Return a block-table row simulating `fold_start=0` bug (repeats tile-0 blocks across tiles)."""
+    orig_blks_per_tile = int(tile_size) // int(block_len)
+    if orig_blks_per_tile <= 0:
+        raise ValueError(f"Invalid orig_blks_per_tile={orig_blks_per_tile}")
+    return bt_row[np.arange(len(bt_row)) % orig_blks_per_tile]
+
+
 def _active_lengths_for_batch(batch: int, max_context_len: int, s_active: int) -> list[int]:
     if batch == 1:
         return [max_context_len]
@@ -268,11 +276,15 @@ def configure_standalone_runtime() -> None:
 
 
 def run_standalone_trn2(
-    s_ctx: int, batch: int, compare_old: bool = False, smoke_inputs_only: bool = False
+    s_ctx: int,
+    batch: int,
+    compare_old: bool = False,
+    compare_old_resize: bool = False,
+    smoke_inputs_only: bool = False,
 ) -> None:
     """Direct Trn2 execution via vllm_neuron attention_decode + Neuron graph capture."""
-    if compare_old and smoke_inputs_only:
-        raise ValueError("Input smoke testing cannot substitute for --compare-old boundary proof")
+    if sum(bool(x) for x in (compare_old, compare_old_resize, smoke_inputs_only)) > 1:
+        raise ValueError("Input smoke testing and negative-control modes cannot substitute for one another")
     configure_standalone_runtime()
     cache_env_keys = (
         "NKI_DISABLE_TRACE_CACHE",
@@ -308,10 +320,21 @@ def run_standalone_trn2(
     idx = tkg_src.find("if atp.interleaved_fa_tiles:")
     snip = tkg_src[idx : idx + 450] if idx != -1 else ""
     has_add1 = ("op0=nl.add, operand0=1" in snip) and ("op0=nl.right_shift, operand0=1" in snip)
+    r_idx = tkg_src.find("orig_blk_start = fold_start * TC.p_max // resize_factor")
+    r_snip = tkg_src[r_idx : r_idx + 1800] if r_idx != -1 else ""
+    has_dynamic_resize_fix = ("dynamic_orig_blk_offset" in r_snip) and ("indirect_dim=1" in r_snip)
     if compare_old and has_add1:
         raise AssertionError(f"--compare-old loaded fixed attention_tkg with add-1 ({attention_tkg.__file__})")
-    if (not compare_old) and (not has_add1):
-        raise AssertionError(f"Expected fixed attention_tkg with add-1, got {attention_tkg.__file__}")
+    if compare_old_resize and not (has_add1 and not has_dynamic_resize_fix):
+        raise AssertionError(
+            f"--compare-old-resize expected add-1 without resize fix, got has_add1={has_add1}, "
+            f"has_dynamic_resize_fix={has_dynamic_resize_fix} ({attention_tkg.__file__})"
+        )
+    if (not compare_old) and (not compare_old_resize) and not (has_add1 and has_dynamic_resize_fix):
+        raise AssertionError(
+            f"Expected fixed attention_tkg with add-1 and resize fix, got has_add1={has_add1}, "
+            f"has_dynamic_resize_fix={has_dynamic_resize_fix} ({attention_tkg.__file__})"
+        )
 
     block_len = 32
     d_head = 128
@@ -319,6 +342,22 @@ def run_standalone_trn2(
     H = 4096
     s_active = 1
     lnc = int(os.environ.get("NEURON_LOGICAL_NC_CONFIG", "2"))
+    reduced_block_len, resize_factor = attention_tkg_utils.resize_cache_block_len_for_attention_tkg_kernel(
+        num_blocks_per_batch=s_ctx // block_len,
+        block_len=block_len,
+        lnc=lnc,
+        p_max=128,
+        bs=batch,
+        q_head=q_heads,
+        s_active=s_active,
+        full_sprior=s_ctx,
+        enable_fa_s_prior_tiling=True,
+        fuse_rope=False,
+    )
+    if compare_old_resize and resize_factor <= 1:
+        raise AssertionError(
+            f"--compare-old-resize requires resize_factor > 1 (got {resize_factor} for S_ctx={s_ctx}, batch={batch}, tile={tile})"
+        )
     batch_sharded = attention_tkg_utils.is_batch_sharded(batch, q_heads, s_active, s_ctx, 128, False)
     sprior_sharded = attention_tkg_utils.is_s_prior_sharded(batch, q_heads, s_active, s_ctx, 128, False)
     s_prior_nc = s_ctx // (lnc if sprior_sharded else 1)
@@ -339,10 +378,12 @@ def run_standalone_trn2(
     )
     print(
         f"[trn2-boundary] S_ctx={s_ctx} batch={batch} tile={tile} compare_old={compare_old} "
-        f"has_add1={has_add1} attention_tkg={attention_tkg.__file__} nkilib={attention_tkg_utils.__file__}"
+        f"compare_old_resize={compare_old_resize} has_add1={has_add1} has_dynamic_resize_fix={has_dynamic_resize_fix} "
+        f"attention_tkg={attention_tkg.__file__} nkilib={attention_tkg_utils.__file__}"
     )
     print(
-        f"[trn2-path] lnc={lnc} tile={tile} use_fa={use_fa} interleaved_fa_tiles={interleaved_fa} "
+        f"[trn2-path] lnc={lnc} tile={tile} reduced_block_len={reduced_block_len} resize_factor={resize_factor} "
+        f"use_fa={use_fa} interleaved_fa_tiles={interleaved_fa} "
         f"is_batch_sharded={batch_sharded} is_s_prior_sharded={sprior_sharded} is_qk_swapped={qk_swapped}"
     )
     lengths = [m for m in BOUNDARY_LENGTHS if m <= s_ctx]
@@ -407,7 +448,9 @@ def run_standalone_trn2(
     bt_t = torch.from_numpy(shuffled_bt).to(dtype=torch.int32).to(dev)
 
     tested_bug_boundaries = 0
+    tested_resize_boundaries = 0
     unaffected_checked = 0
+    secondary_row = batch // 2
     for mcl in lengths:
         k_np = k_cache_np.copy()
         v_np = v_cache_np.copy()
@@ -428,6 +471,19 @@ def run_standalone_trn2(
             q_target=q_target,
             w_out_head0=w_out_head0,
         )
+        if (not compare_old) and batch >= 2 and pos_vals[secondary_row] >= 2:
+            sec_omitted_pos = max(0, pos_vals[secondary_row] - 2)
+            q_target_sec = x_np[secondary_row, 0] @ w_qkv_np[:, :d_head]
+            inject_omitted_token_needle(
+                {"active_blocks_table": shuffled_bt, "K_cache": k_np, "V_cache": v_np},
+                target_row=secondary_row,
+                omitted_pos=sec_omitted_pos,
+                block_len=block_len,
+                d_head=d_head,
+                q_target=q_target_sec,
+                w_out_head0=w_out_head0,
+                seed=109,
+            )
 
         k_t = torch.from_numpy(k_np).to(dtype=torch.bfloat16).to(dev)
         v_t = torch.from_numpy(v_np).to(dtype=torch.bfloat16).to(dev)
@@ -462,56 +518,128 @@ def run_standalone_trn2(
         row0_diff = (out_dyn[0].cpu().float() - out_static[0].cpu().float()).abs().max().item()
         print(f"  mcl={mcl:5d} row0_max_diff={row0_diff:.6f} all_max_diff={diff:.6f}")
         is_bug_boundary = (batch * q_heads < 128) and ((mcl - 1) % (2 * tile) == 0) and (mcl > 1)
-        if is_bug_boundary:
+        is_resize_bug_length = (resize_factor > 1) and (omitted_pos >= tile)
+        check_ref_length = is_bug_boundary or is_resize_bug_length or (mcl in (2048, 2049, 2050))
+        if check_ref_length:
+            w_qkv_bf16_np = w_qkv_t.cpu().float().numpy()
+            w_out_bf16_np = w_out_t.cpu().float().numpy()
+            k_bf16_np = k_t.cpu().float().numpy()
+            v_bf16_np = v_t.cpu().float().numpy()
+            x_bf16_np = x_t.cpu().float().numpy()
+            out_static_cpu = out_static.cpu().float().numpy()
+            out_dyn_cpu = out_dyn.cpu().float().numpy()
+            out_static_r0 = out_static_cpu[0].reshape(-1)
+            out_dyn_r0 = out_dyn_cpu[0].reshape(-1)
+
             ref_intact = compute_full_projected_bf16_reference_row0(
-                x_bf16=x_t[0, 0].cpu().float().numpy(),
-                w_qkv_bf16=w_qkv_t.cpu().float().numpy(),
-                w_out_bf16=w_out_t.cpu().float().numpy(),
+                x_bf16=x_bf16_np[0, 0],
+                w_qkv_bf16=w_qkv_bf16_np,
+                w_out_bf16=w_out_bf16_np,
                 bt_row=shuffled_bt[0],
-                k_bf16=k_t.cpu().float().numpy(),
-                v_bf16=v_t.cpu().float().numpy(),
+                k_bf16=k_bf16_np,
+                v_bf16=v_bf16_np,
                 pos_id=int(pos_vals[0] - 1),
                 q_heads=q_heads,
                 d_head=d_head,
                 block_len=block_len,
                 overwrite_slot=None,
             )
-            ref_overwritten = compute_full_projected_bf16_reference_row0(
-                x_bf16=x_t[0, 0].cpu().float().numpy(),
-                w_qkv_bf16=w_qkv_t.cpu().float().numpy(),
-                w_out_bf16=w_out_t.cpu().float().numpy(),
-                bt_row=shuffled_bt[0],
-                k_bf16=k_t.cpu().float().numpy(),
-                v_bf16=v_t.cpu().float().numpy(),
-                pos_id=int(pos_vals[0] - 1),
-                q_heads=q_heads,
-                d_head=d_head,
-                block_len=block_len,
-                overwrite_slot=omitted_pos,
-            )
-            out_static_r0 = out_static[0].cpu().float().numpy().reshape(-1)
-            out_dyn_r0 = out_dyn[0].cpu().float().numpy().reshape(-1)
-            ref_ctrl_diff = float(np.max(np.abs(ref_intact - ref_overwritten)))
             static_vs_intact = float(np.max(np.abs(out_static_r0 - ref_intact)))
-            static_vs_overwritten = float(np.max(np.abs(out_static_r0 - ref_overwritten)))
             dyn_vs_intact = float(np.max(np.abs(out_dyn_r0 - ref_intact)))
-            dyn_vs_overwritten = float(np.max(np.abs(out_dyn_r0 - ref_overwritten)))
-            print(
-                f"  [bf16-ref] mcl={mcl} omitted_pos={omitted_pos} ref_ctrl_diff={ref_ctrl_diff:.6f} "
-                f"static_vs_intact={static_vs_intact:.6f} static_vs_overwritten={static_vs_overwritten:.6f} "
-                f"dyn_vs_intact={dyn_vs_intact:.6f} dyn_vs_overwritten={dyn_vs_overwritten:.6f}"
-            )
-            assert ref_ctrl_diff > 0.05, f"Full BF16 reference insensitive at mcl={mcl}: {ref_ctrl_diff}"
             assert static_vs_intact < 0.05, (
                 f"Static reference mismatch vs intact BF16 ref at mcl={mcl}: {static_vs_intact}"
             )
-            assert static_vs_overwritten > 0.05, (
-                f"Static kernel failed overwrite sensitivity control at mcl={mcl}: {static_vs_overwritten}"
-            )
-            if not compare_old:
+
+            if is_bug_boundary and not compare_old_resize:
+                ref_overwritten = compute_full_projected_bf16_reference_row0(
+                    x_bf16=x_bf16_np[0, 0],
+                    w_qkv_bf16=w_qkv_bf16_np,
+                    w_out_bf16=w_out_bf16_np,
+                    bt_row=shuffled_bt[0],
+                    k_bf16=k_bf16_np,
+                    v_bf16=v_bf16_np,
+                    pos_id=int(pos_vals[0] - 1),
+                    q_heads=q_heads,
+                    d_head=d_head,
+                    block_len=block_len,
+                    overwrite_slot=omitted_pos,
+                )
+                ref_ctrl_diff = float(np.max(np.abs(ref_intact - ref_overwritten)))
+                static_vs_overwritten = float(np.max(np.abs(out_static_r0 - ref_overwritten)))
+                dyn_vs_overwritten = float(np.max(np.abs(out_dyn_r0 - ref_overwritten)))
+                print(
+                    f"  [bf16-ref] mcl={mcl} omitted_pos={omitted_pos} ref_ctrl_diff={ref_ctrl_diff:.6f} "
+                    f"static_vs_intact={static_vs_intact:.6f} static_vs_overwritten={static_vs_overwritten:.6f} "
+                    f"dyn_vs_intact={dyn_vs_intact:.6f} dyn_vs_overwritten={dyn_vs_overwritten:.6f}"
+                )
+                assert ref_ctrl_diff > 0.05, f"Full BF16 reference insensitive at mcl={mcl}: {ref_ctrl_diff}"
+                assert static_vs_overwritten > 0.05, (
+                    f"Static kernel failed overwrite sensitivity control at mcl={mcl}: {static_vs_overwritten}"
+                )
+                if not compare_old:
+                    assert dyn_vs_intact < 0.05, (
+                        f"Fixed dynamic FA mismatch vs intact BF16 ref at mcl={mcl}: {dyn_vs_intact}"
+                    )
+
+            if is_resize_bug_length:
+                ref_broken_resize = compute_full_projected_bf16_reference_row0(
+                    x_bf16=x_bf16_np[0, 0],
+                    w_qkv_bf16=w_qkv_bf16_np,
+                    w_out_bf16=w_out_bf16_np,
+                    bt_row=make_broken_resize_block_table_row(shuffled_bt[0], tile, block_len),
+                    k_bf16=k_bf16_np,
+                    v_bf16=v_bf16_np,
+                    pos_id=int(pos_vals[0] - 1),
+                    q_heads=q_heads,
+                    d_head=d_head,
+                    block_len=block_len,
+                    overwrite_slot=None,
+                )
+                ref_resize_ctrl_diff = float(np.max(np.abs(ref_intact - ref_broken_resize)))
+                static_vs_broken_resize = float(np.max(np.abs(out_static_r0 - ref_broken_resize)))
+                dyn_vs_broken_resize = float(np.max(np.abs(out_dyn_r0 - ref_broken_resize)))
+                print(
+                    f"  [bf16-resize-ref] mcl={mcl} omitted_pos={omitted_pos} ref_resize_ctrl_diff={ref_resize_ctrl_diff:.6f} "
+                    f"static_vs_intact={static_vs_intact:.6f} static_vs_broken_resize={static_vs_broken_resize:.6f} "
+                    f"dyn_vs_intact={dyn_vs_intact:.6f} dyn_vs_broken_resize={dyn_vs_broken_resize:.6f}"
+                )
+                assert ref_resize_ctrl_diff > 0.05, (
+                    f"Full BF16 resize reference insensitive at mcl={mcl}: {ref_resize_ctrl_diff}"
+                )
+                assert static_vs_broken_resize > 0.05, (
+                    f"Static kernel failed broken-resize sensitivity control at mcl={mcl}: {static_vs_broken_resize}"
+                )
+
+            if (not compare_old) and (not compare_old_resize):
                 assert dyn_vs_intact < 0.05, (
                     f"Fixed dynamic FA mismatch vs intact BF16 ref at mcl={mcl}: {dyn_vs_intact}"
                 )
+                if is_resize_bug_length:
+                    assert dyn_vs_broken_resize > 0.05, (
+                        f"Fixed dynamic FA failed broken-resize divergence at mcl={mcl}: {dyn_vs_broken_resize}"
+                    )
+                if batch >= 2 and pos_vals[secondary_row] >= 2:
+                    ref_sec_intact = compute_full_projected_bf16_reference_row0(
+                        x_bf16=x_bf16_np[secondary_row, 0],
+                        w_qkv_bf16=w_qkv_bf16_np,
+                        w_out_bf16=w_out_bf16_np,
+                        bt_row=shuffled_bt[secondary_row],
+                        k_bf16=k_bf16_np,
+                        v_bf16=v_bf16_np,
+                        pos_id=int(pos_vals[secondary_row] - 1),
+                        q_heads=q_heads,
+                        d_head=d_head,
+                        block_len=block_len,
+                        overwrite_slot=None,
+                    )
+                    static_sec_vs_intact = float(np.max(np.abs(out_static_cpu[secondary_row].reshape(-1) - ref_sec_intact)))
+                    dyn_sec_vs_intact = float(np.max(np.abs(out_dyn_cpu[secondary_row].reshape(-1) - ref_sec_intact)))
+                    assert static_sec_vs_intact < 0.05, (
+                        f"Static secondary row {secondary_row} mismatch at mcl={mcl}: {static_sec_vs_intact}"
+                    )
+                    assert dyn_sec_vs_intact < 0.05, (
+                        f"Dynamic secondary row {secondary_row} mismatch at mcl={mcl}: {dyn_sec_vs_intact}"
+                    )
 
         if compare_old:
             if is_bug_boundary:
@@ -523,16 +651,35 @@ def run_standalone_trn2(
             else:
                 unaffected_checked += 1
                 assert diff < 0.05, f"Unaffected length mismatch in --compare-old at mcl={mcl}, tile={tile}: {diff}"
+        elif compare_old_resize:
+            if is_resize_bug_length:
+                tested_resize_boundaries += 1
+                assert row0_diff > 0.05, (
+                    f"Expected broken resize mismatch at mcl={mcl}, tile={tile}, got {row0_diff}"
+                )
+                assert dyn_vs_broken_resize < 0.05, (
+                    f"Expected unpatched resize kernel to match fold_start=0 broken ref at mcl={mcl}, got {dyn_vs_broken_resize}"
+                )
+            else:
+                unaffected_checked += 1
+                assert diff < 0.05, (
+                    f"Unaffected length mismatch in --compare-old-resize at mcl={mcl}, tile={tile}: {diff}"
+                )
         else:
             assert diff < 0.05, f"Dynamic FA mismatch at S_ctx={s_ctx}, batch={batch}, mcl={mcl}, tile={tile}: {diff}"
 
     print(
         f"[trn2-boundary] DONE tested_bug_boundaries={tested_bug_boundaries} "
-        f"unaffected_checked={unaffected_checked}"
+        f"tested_resize_boundaries={tested_resize_boundaries} unaffected_checked={unaffected_checked}"
     )
     if compare_old:
         assert tested_bug_boundaries > 0, (
             f"Vacuous --compare-old run: no bug boundary hit for S_ctx={s_ctx}, batch={batch}, tile={tile}"
+        )
+    if compare_old_resize:
+        assert tested_resize_boundaries > 0 and unaffected_checked > 0, (
+            f"Incomplete --compare-old-resize run: tested_resize_boundaries={tested_resize_boundaries}, "
+            f"unaffected_checked={unaffected_checked} for S_ctx={s_ctx}, batch={batch}, tile={tile}"
         )
 
 
@@ -542,8 +689,13 @@ if __name__ == "__main__":
     parser.add_argument("--batch", type=int, default=8)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--compare-old", action="store_true", help="Assert old (726c501) checkout misses needle at boundaries")
+    mode.add_argument("--compare-old-resize", action="store_true", help="Assert 1a26d68 checkout fails resized-block dynamic offset at >=tile")
     mode.add_argument("--smoke-inputs-only", action="store_true", help="Check input transfers only; does not prove kernel correctness")
     args = parser.parse_args()
     run_standalone_trn2(
-        args.s_ctx, args.batch, compare_old=args.compare_old, smoke_inputs_only=args.smoke_inputs_only
+        args.s_ctx,
+        args.batch,
+        compare_old=args.compare_old,
+        compare_old_resize=args.compare_old_resize,
+        smoke_inputs_only=args.smoke_inputs_only,
     )
