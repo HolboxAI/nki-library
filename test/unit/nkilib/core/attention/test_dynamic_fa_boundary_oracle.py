@@ -861,3 +861,22 @@ def test_load_and_reshape_active_blk_table_dynamic_dma_matches_static_across_res
     with pytest.raises(IndexError, match="out of bounds"):
         bad_src.read_array()
 
+
+def test_trn2_provenance_detector_classifies_three_pinned_attention_tkg_sources():
+    """Classify the actual 726c501, 1a26d68, and working-tree attention_tkg.py sources via AST."""
+    trn2_path = NKI_ROOT / "test" / "integration" / "nkilib" / "core" / "attention" / "test_dynamic_fa_boundaries_trn2.py"
+    spec = importlib.util.spec_from_file_location("trn2_boundaries", trn2_path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec is not None and spec.loader is not None
+    spec.loader.exec_module(mod)
+
+    rel_path = "src/nkilib_src/nkilib/core/attention/attention_tkg.py"
+    src_726 = subprocess.check_output(["git", "-C", str(NKI_ROOT), "show", f"726c50120dbf03eed3202e541501d851b2ebd156:{rel_path}"], text=True)
+    src_1a2 = subprocess.check_output(["git", "-C", str(NKI_ROOT), "show", f"1a26d689cb071f5b15355db7dbbcfd69e296e8a6:{rel_path}"], text=True)
+    src_head = ATTN_TKG_PATH.read_text()
+
+    assert mod.inspect_attention_tkg_fixes(src_726) == {"has_add1": False, "has_dynamic_resize_fix": False}
+    assert mod.inspect_attention_tkg_fixes(src_1a2) == {"has_add1": True, "has_dynamic_resize_fix": False}
+    assert mod.inspect_attention_tkg_fixes(src_head) == {"has_add1": True, "has_dynamic_resize_fix": True}
+
+

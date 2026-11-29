@@ -19,6 +19,7 @@ or executing the attention kernel. This does not satisfy the boundary proof gate
 from __future__ import annotations
 
 import argparse
+import ast
 from copy import deepcopy
 from dataclasses import replace
 import math
@@ -259,6 +260,60 @@ def test_dynamic_fa_boundaries_32k_cache(test_manager, platform_target, mcl: int
     _run_case_via_orchestrator(test_manager, platform_target, s_ctx=32768, batch=batch, mcl=mcl)
 
 
+def inspect_attention_tkg_fixes(src_text: str) -> dict[str, bool]:
+    """Structurally inspect `attention_tkg.py` AST for the add-1 and resized-block dynamic fixes."""
+    tree = ast.parse(src_text)
+    has_add1 = False
+    has_resize_fix = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.If) and isinstance(node.test, ast.Attribute) and node.test.attr == "interleaved_fa_tiles":
+            calls = [n for n in ast.walk(node) if isinstance(n, ast.Call)]
+            saw_add1 = any(
+                any(k.arg == "op0" and isinstance(k.value, ast.Attribute) and k.value.attr == "add" for k in c.keywords)
+                and any(k.arg == "operand0" and isinstance(k.value, ast.Constant) and k.value.value == 1 for k in c.keywords)
+                for c in calls
+            )
+            saw_rshift1 = any(
+                any(k.arg == "op0" and isinstance(k.value, ast.Attribute) and k.value.attr == "right_shift" for k in c.keywords)
+                and any(k.arg == "operand0" and isinstance(k.value, ast.Constant) and k.value.value == 1 for k in c.keywords)
+                for c in calls
+            )
+            if saw_add1 and saw_rshift1:
+                has_add1 = True
+        if isinstance(node, ast.FunctionDef) and node.name == "_load_and_reshape_active_blk_table":
+            for stmt in ast.walk(node):
+                if (
+                    isinstance(stmt, ast.If)
+                    and isinstance(stmt.test, ast.Compare)
+                    and isinstance(stmt.test.left, ast.Name)
+                    and stmt.test.left.id == "resize_factor"
+                    and len(stmt.test.ops) == 1
+                    and isinstance(stmt.test.ops[0], ast.Eq)
+                    and len(stmt.test.comparators) == 1
+                    and isinstance(stmt.test.comparators[0], ast.Constant)
+                    and stmt.test.comparators[0].value == 1
+                ):
+                    orelse_mod = ast.Module(body=stmt.orelse, type_ignores=[])
+                    calls = [n for n in ast.walk(orelse_mod) if isinstance(n, ast.Call)]
+                    saw_offset_mul = any(
+                        isinstance(c.func, ast.Attribute)
+                        and c.func.attr == "tensor_scalar"
+                        and any(k.arg == "dst" and isinstance(k.value, ast.Name) and k.value.id == "dynamic_orig_blk_offset" for k in c.keywords)
+                        and any(k.arg == "op0" and isinstance(k.value, ast.Attribute) and k.value.attr == "multiply" for k in c.keywords)
+                        for c in calls
+                    )
+                    saw_ap_dim1 = any(
+                        isinstance(c.func, ast.Attribute)
+                        and c.func.attr == "ap"
+                        and any(k.arg == "scalar_offset" and isinstance(k.value, ast.Name) and k.value.id == "dynamic_orig_blk_offset" for k in c.keywords)
+                        and any(k.arg == "indirect_dim" and isinstance(k.value, ast.Constant) and k.value.value == 1 for k in c.keywords)
+                        for c in calls
+                    )
+                    if saw_offset_mul and saw_ap_dim1:
+                        has_resize_fix = True
+    return {"has_add1": has_add1, "has_dynamic_resize_fix": has_resize_fix}
+
+
 def configure_standalone_runtime() -> None:
     """Bootstrap collectives even for a single logical core (two LNC2 programs).
 
@@ -316,13 +371,9 @@ def run_standalone_trn2(
     from vllm_neuron.functional.attention.attention_decode import attention_decode
 
     tile = attention_tkg_utils._FA_TILE_SIZE
-    tkg_src = Path(attention_tkg.__file__).read_text()
-    idx = tkg_src.find("if atp.interleaved_fa_tiles:")
-    snip = tkg_src[idx : idx + 450] if idx != -1 else ""
-    has_add1 = ("op0=nl.add, operand0=1" in snip) and ("op0=nl.right_shift, operand0=1" in snip)
-    r_idx = tkg_src.find("orig_blk_start = fold_start * TC.p_max // resize_factor")
-    r_snip = tkg_src[r_idx : r_idx + 1800] if r_idx != -1 else ""
-    has_dynamic_resize_fix = ("dynamic_orig_blk_offset" in r_snip) and ("indirect_dim=1" in r_snip)
+    fixes = inspect_attention_tkg_fixes(Path(attention_tkg.__file__).read_text())
+    has_add1 = fixes["has_add1"]
+    has_dynamic_resize_fix = fixes["has_dynamic_resize_fix"]
     if compare_old and has_add1:
         raise AssertionError(f"--compare-old loaded fixed attention_tkg with add-1 ({attention_tkg.__file__})")
     if compare_old_resize and not (has_add1 and not has_dynamic_resize_fix):
