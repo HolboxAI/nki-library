@@ -440,6 +440,9 @@ def attention_tkg(
         max_ctx_sbuf = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
         nisa.dma_copy(dst=max_ctx_sbuf, src=max_context_len)
         if atp.interleaved_fa_tiles:
+            # Ceiling-divide mcl by 2 so odd boundary lengths (2 * tile * k + 1)
+            # do not under-count tile pairs on interleaved LNC2 cores.
+            nisa.tensor_scalar(dst=max_ctx_sbuf, data=max_ctx_sbuf, op0=nl.add, operand0=1)
             nisa.tensor_scalar(dst=max_ctx_sbuf, data=max_ctx_sbuf, op0=nl.right_shift, operand0=1)
         fa_tile_shift = int(math.log2(atp.fa_tile_s_prior))
         # Compute: num_non_last_tiles = max(ceil(mcl / tile_size) - 1, 0)
