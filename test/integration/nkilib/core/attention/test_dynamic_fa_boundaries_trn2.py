@@ -23,6 +23,7 @@ from copy import deepcopy
 from dataclasses import replace
 import math
 import os
+from pathlib import Path
 import random
 import socket
 
@@ -116,6 +117,46 @@ def inject_omitted_token_needle(
     else:
         k_cache[phys_blk, in_blk, :] = needle_k.astype(k_cache.dtype)
         v_cache[phys_blk, in_blk, :] = needle_v.astype(v_cache.dtype)
+
+
+def compute_full_projected_bf16_reference_row0(
+    *,
+    x_bf16: np.ndarray,
+    w_qkv_bf16: np.ndarray,
+    w_out_bf16: np.ndarray,
+    bt_row: np.ndarray,
+    k_bf16: np.ndarray,
+    v_bf16: np.ndarray,
+    pos_id: int,
+    q_heads: int = 4,
+    d_head: int = 128,
+    block_len: int = 32,
+    overwrite_slot: int | None = None,
+) -> np.ndarray:
+    """Compute row-0 full multi-head attention + W_out projection from BF16-rounded inputs."""
+    qkv = x_bf16.astype(np.float32).reshape(-1) @ w_qkv_bf16.astype(np.float32)
+    q = qkv[: q_heads * d_head].reshape(q_heads, d_head)
+    k_act = qkv[q_heads * d_head : (q_heads + 1) * d_head]
+    v_act = qkv[(q_heads + 1) * d_head :]
+    n_blks = (int(pos_id) + block_len - 1) // block_len
+    k_prior = k_bf16[bt_row[:n_blks]].reshape(-1, d_head)[:pos_id].astype(np.float32).copy()
+    v_prior = v_bf16[bt_row[:n_blks]].reshape(-1, d_head)[:pos_id].astype(np.float32).copy()
+    if overwrite_slot is not None:
+        if not (0 <= overwrite_slot < len(k_prior)):
+            raise ValueError(f"overwrite_slot={overwrite_slot} out of range [0, {len(k_prior)})")
+        k_prior[overwrite_slot] = k_act
+        v_prior[overwrite_slot] = v_act
+        k_all = k_prior
+        v_all = v_prior
+    else:
+        k_all = np.vstack([k_prior, k_act[None, :]])
+        v_all = np.vstack([v_prior, v_act[None, :]])
+    scores = (q @ k_all.T) / math.sqrt(float(d_head))
+    scores = scores - np.max(scores, axis=1, keepdims=True)
+    probs = np.exp(scores)
+    probs = probs / np.sum(probs, axis=1, keepdims=True)
+    ctx = (probs @ v_all).reshape(q_heads * d_head)
+    return ctx @ w_out_bf16.astype(np.float32)
 
 
 def _active_lengths_for_batch(batch: int, max_context_len: int, s_active: int) -> list[int]:
@@ -233,28 +274,71 @@ def run_standalone_trn2(
     if compare_old and smoke_inputs_only:
         raise ValueError("Input smoke testing cannot substitute for --compare-old boundary proof")
     configure_standalone_runtime()
+    cache_env_keys = (
+        "NKI_DISABLE_TRACE_CACHE",
+        "NKI_TRACE_CACHE_URL",
+        "NKI_TRACE_CACHE_ROOTS",
+        "TORCH_NEURONX_HLO_CACHE_DIR",
+        "TORCH_NEURONX_NEFF_CACHE_DIR",
+        "TORCH_NEURONX_NEFF_LOCAL_CACHE_DIR",
+        "TORCHINDUCTOR_CACHE_DIR",
+        "NEURON_COMPILE_CACHE_URL",
+        "TORCH_CACHING_PRECOMPILE",
+    )
+    print("[trn2-cache-env]", {k: os.environ.get(k) for k in cache_env_keys})
     import libtorch_neuronx_lite  # noqa: F401  # registers neuron device + compiler backend
     import torch
     try:
-        from nkilib.core.attention import attention_tkg_utils
+        from nkilib.core.attention import attention_tkg, attention_tkg_utils
         from nkilib.core.utils.common_types import QuantizationType
     except ImportError:
-        from nkilib_src.nkilib.core.attention import attention_tkg_utils
+        from nkilib_src.nkilib.core.attention import attention_tkg, attention_tkg_utils
         from nkilib_src.nkilib.core.utils.common_types import QuantizationType
     from vllm_neuron.envs import get_compile_backend_name
     from vllm_neuron.functional.attention.attention_decode import attention_decode
 
     tile = attention_tkg_utils._FA_TILE_SIZE
-    print(
-        f"[trn2-boundary] S_ctx={s_ctx} batch={batch} tile={tile} compare_old={compare_old} "
-        f"nkilib={attention_tkg_utils.__file__}"
-    )
+    tkg_src = Path(attention_tkg.__file__).read_text()
+    idx = tkg_src.find("if atp.interleaved_fa_tiles:")
+    snip = tkg_src[idx : idx + 450] if idx != -1 else ""
+    has_add1 = ("op0=nl.add, operand0=1" in snip) and ("op0=nl.right_shift, operand0=1" in snip)
+    if compare_old and has_add1:
+        raise AssertionError(f"--compare-old loaded fixed attention_tkg with add-1 ({attention_tkg.__file__})")
+    if (not compare_old) and (not has_add1):
+        raise AssertionError(f"Expected fixed attention_tkg with add-1, got {attention_tkg.__file__}")
 
     block_len = 32
     d_head = 128
     q_heads = 4
     H = 4096
     s_active = 1
+    lnc = int(os.environ.get("NEURON_LOGICAL_NC_CONFIG", "2"))
+    batch_sharded = attention_tkg_utils.is_batch_sharded(batch, q_heads, s_active, s_ctx, 128, False)
+    sprior_sharded = attention_tkg_utils.is_s_prior_sharded(batch, q_heads, s_active, s_ctx, 128, False)
+    s_prior_nc = s_ctx // (lnc if sprior_sharded else 1)
+    use_fa, _ = attention_tkg_utils.uses_flash_attention(True, s_prior_nc)
+    interleaved_fa = bool(sprior_sharded and lnc == 2)
+    qk_swapped = attention_tkg_utils.is_qk_swapped(
+        bs=batch,
+        q_head=q_heads,
+        d_head=d_head,
+        s_active=s_active,
+        curr_sprior=s_ctx,
+        lnc=lnc,
+        p_max=128,
+        is_block_kv=True,
+        is_2byte_kv=True,
+        fp8_packed=False,
+        fuse_rope=False,
+    )
+    print(
+        f"[trn2-boundary] S_ctx={s_ctx} batch={batch} tile={tile} compare_old={compare_old} "
+        f"has_add1={has_add1} attention_tkg={attention_tkg.__file__} nkilib={attention_tkg_utils.__file__}"
+    )
+    print(
+        f"[trn2-path] lnc={lnc} tile={tile} use_fa={use_fa} interleaved_fa_tiles={interleaved_fa} "
+        f"is_batch_sharded={batch_sharded} is_s_prior_sharded={sprior_sharded} is_qk_swapped={qk_swapped}"
+    )
     lengths = [m for m in BOUNDARY_LENGTHS if m <= s_ctx]
     dev = torch.device("neuron:0")
     backend = get_compile_backend_name()
@@ -372,10 +456,64 @@ def run_standalone_trn2(
         row0_diff = (out_dyn[0].cpu().float() - out_static[0].cpu().float()).abs().max().item()
         print(f"  mcl={mcl:5d} row0_max_diff={row0_diff:.6f} all_max_diff={diff:.6f}")
         is_bug_boundary = (batch * q_heads < 128) and ((mcl - 1) % (2 * tile) == 0) and (mcl > 1)
+        if is_bug_boundary:
+            ref_intact = compute_full_projected_bf16_reference_row0(
+                x_bf16=x_t[0, 0].cpu().float().numpy(),
+                w_qkv_bf16=w_qkv_t.cpu().float().numpy(),
+                w_out_bf16=w_out_t.cpu().float().numpy(),
+                bt_row=shuffled_bt[0],
+                k_bf16=k_t.cpu().float().numpy(),
+                v_bf16=v_t.cpu().float().numpy(),
+                pos_id=int(pos_vals[0] - 1),
+                q_heads=q_heads,
+                d_head=d_head,
+                block_len=block_len,
+                overwrite_slot=None,
+            )
+            ref_overwritten = compute_full_projected_bf16_reference_row0(
+                x_bf16=x_t[0, 0].cpu().float().numpy(),
+                w_qkv_bf16=w_qkv_t.cpu().float().numpy(),
+                w_out_bf16=w_out_t.cpu().float().numpy(),
+                bt_row=shuffled_bt[0],
+                k_bf16=k_t.cpu().float().numpy(),
+                v_bf16=v_t.cpu().float().numpy(),
+                pos_id=int(pos_vals[0] - 1),
+                q_heads=q_heads,
+                d_head=d_head,
+                block_len=block_len,
+                overwrite_slot=omitted_pos,
+            )
+            out_static_r0 = out_static[0].cpu().float().numpy().reshape(-1)
+            out_dyn_r0 = out_dyn[0].cpu().float().numpy().reshape(-1)
+            ref_ctrl_diff = float(np.max(np.abs(ref_intact - ref_overwritten)))
+            static_vs_intact = float(np.max(np.abs(out_static_r0 - ref_intact)))
+            static_vs_overwritten = float(np.max(np.abs(out_static_r0 - ref_overwritten)))
+            dyn_vs_intact = float(np.max(np.abs(out_dyn_r0 - ref_intact)))
+            dyn_vs_overwritten = float(np.max(np.abs(out_dyn_r0 - ref_overwritten)))
+            print(
+                f"  [bf16-ref] mcl={mcl} omitted_pos={omitted_pos} ref_ctrl_diff={ref_ctrl_diff:.6f} "
+                f"static_vs_intact={static_vs_intact:.6f} static_vs_overwritten={static_vs_overwritten:.6f} "
+                f"dyn_vs_intact={dyn_vs_intact:.6f} dyn_vs_overwritten={dyn_vs_overwritten:.6f}"
+            )
+            assert ref_ctrl_diff > 0.05, f"Full BF16 reference insensitive at mcl={mcl}: {ref_ctrl_diff}"
+            assert static_vs_intact < 0.05, (
+                f"Static reference mismatch vs intact BF16 ref at mcl={mcl}: {static_vs_intact}"
+            )
+            assert static_vs_overwritten > 0.05, (
+                f"Static kernel failed overwrite sensitivity control at mcl={mcl}: {static_vs_overwritten}"
+            )
+            if not compare_old:
+                assert dyn_vs_intact < 0.05, (
+                    f"Fixed dynamic FA mismatch vs intact BF16 ref at mcl={mcl}: {dyn_vs_intact}"
+                )
+
         if compare_old:
             if is_bug_boundary:
                 tested_bug_boundaries += 1
                 assert row0_diff > 0.05, f"Expected needle miss on old kernel at mcl={mcl}, tile={tile}, got {row0_diff}"
+                assert dyn_vs_overwritten < 0.05, (
+                    f"Expected old kernel dynamic output to match 1-tile overwritten ref at mcl={mcl}, got {dyn_vs_overwritten}"
+                )
             else:
                 unaffected_checked += 1
                 assert diff < 0.05, f"Unaffected length mismatch in --compare-old at mcl={mcl}, tile={tile}: {diff}"

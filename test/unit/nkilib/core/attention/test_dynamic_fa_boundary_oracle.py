@@ -332,3 +332,71 @@ def test_standalone_runtime_bootstraps_collectives_before_backend_import(monkeyp
     bootstrap = next(node.lineno for node in ast.walk(standalone) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "configure_standalone_runtime")
     backend_import = next(node.lineno for node in ast.walk(standalone) if isinstance(node, ast.Import) and any(alias.name == "libtorch_neuronx_lite" for alias in node.names))
     assert bootstrap < backend_import
+
+
+def test_full_projected_4head_bf16_reference_overwrite_control_at_16385():
+    """Verify full 4-head 4096-dim BF16 reference sensitivity when slot 16383 is overwritten at mcl=16385."""
+    import numpy as np
+
+    trn2_path = NKI_ROOT / "test" / "integration" / "nkilib" / "core" / "attention" / "test_dynamic_fa_boundaries_trn2.py"
+    spec = importlib.util.spec_from_file_location("trn2_boundaries", trn2_path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec is not None and spec.loader is not None
+    spec.loader.exec_module(mod)
+
+    def trunc_bf16(x: np.ndarray) -> np.ndarray:
+        u = x.astype(np.float32).view(np.uint32)
+        u = (u + 0x7FFF + ((u >> 16) & 1)) & 0xFFFF0000
+        return u.view(np.float32)
+
+    s_ctx, batch, block_len, d_head, q_heads, hidden = 32768, 8, 32, 128, 4, 4096
+    rng = np.random.default_rng(1234)
+    total_blocks = batch * (s_ctx // block_len) + 64
+    k_np = rng.normal(0, 0.25, size=(total_blocks, block_len, d_head)).astype(np.float32)
+    v_np = rng.normal(0, 0.25, size=(total_blocks, block_len, d_head)).astype(np.float32)
+    bt, _ = mod.make_shuffled_block_table(batch, s_ctx, block_len, num_physical_blocks=total_blocks, seed=17)
+    w_qkv = trunc_bf16(rng.normal(0, 0.05, size=(hidden, (q_heads + 2) * d_head)).astype(np.float32))
+    w_out = trunc_bf16(rng.normal(0, 0.05, size=(q_heads * d_head, hidden)).astype(np.float32))
+    x_bf16 = trunc_bf16(rng.normal(0, 0.25, size=(batch, 1, hidden)).astype(np.float32))[0, 0]
+
+    q_target = x_bf16 @ w_qkv[:, :d_head]
+    mod.inject_omitted_token_needle(
+        {"active_blocks_table": bt, "K_cache": k_np, "V_cache": v_np},
+        target_row=0,
+        omitted_pos=16383,
+        block_len=block_len,
+        d_head=d_head,
+        q_target=q_target,
+        w_out_head0=w_out[:d_head, :],
+    )
+    k_bf16 = trunc_bf16(k_np)
+    v_bf16 = trunc_bf16(v_np)
+
+    ref_intact = mod.compute_full_projected_bf16_reference_row0(
+        x_bf16=x_bf16,
+        w_qkv_bf16=w_qkv,
+        w_out_bf16=w_out,
+        bt_row=bt[0],
+        k_bf16=k_bf16,
+        v_bf16=v_bf16,
+        pos_id=16384,
+        q_heads=q_heads,
+        d_head=d_head,
+        block_len=block_len,
+        overwrite_slot=None,
+    )
+    ref_overwritten = mod.compute_full_projected_bf16_reference_row0(
+        x_bf16=x_bf16,
+        w_qkv_bf16=w_qkv,
+        w_out_bf16=w_out,
+        bt_row=bt[0],
+        k_bf16=k_bf16,
+        v_bf16=v_bf16,
+        pos_id=16384,
+        q_heads=q_heads,
+        d_head=d_head,
+        block_len=block_len,
+        overwrite_slot=16383,
+    )
+    assert ref_intact.shape == (hidden,)
+    assert float(np.max(np.abs(ref_intact - ref_overwritten))) > 0.5
