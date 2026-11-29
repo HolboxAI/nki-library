@@ -269,3 +269,43 @@ def test_aligned_needle_cpu_sensitivity_at_16385():
 
     max_abs_delta = float(np.max(np.abs(out_with - out_without)))
     assert max_abs_delta > 1.0, f"Expected > 1.0 needle sensitivity delta, got {max_abs_delta}"
+
+
+def test_standalone_inputs_do_not_convert_dtype_during_device_copy():
+    """Guard the constructor pattern that crashed before the first paid kernel check.
+
+    This checks the transfer invariant on CPU; actual Neuron round-trips are covered
+    by the explicit --smoke-inputs-only device mode.
+    """
+    trn2_path = NKI_ROOT / "test" / "integration" / "nkilib" / "core" / "attention" / "test_dynamic_fa_boundaries_trn2.py"
+    tree = ast.parse(trn2_path.read_text())
+    standalone = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "run_standalone_trn2")
+    factories = {"tensor", "as_tensor", "ones", "zeros", "empty", "full"}
+    for call in ast.walk(standalone):
+        if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Attribute):
+            continue
+        keywords = {kw.arg: kw.value for kw in call.keywords}
+        is_factory = (
+            isinstance(call.func.value, ast.Name)
+            and call.func.value.id == "torch"
+            and call.func.attr in factories
+        )
+        if is_factory:
+            device = keywords.get("device")
+            assert isinstance(device, ast.Constant) and device.value == "cpu", (
+                f"Line {call.lineno}: construct on CPU, then transfer without changing dtype"
+            )
+        if call.func.attr == "to" and "dtype" in keywords:
+            assert not call.args and "device" not in keywords, (
+                f"Line {call.lineno}: separate dtype conversion from device transfer"
+            )
+
+
+def test_input_smoke_cannot_satisfy_old_kernel_boundary_gate():
+    trn2_path = NKI_ROOT / "test" / "integration" / "nkilib" / "core" / "attention" / "test_dynamic_fa_boundaries_trn2.py"
+    spec = importlib.util.spec_from_file_location("trn2_boundaries", trn2_path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec is not None and spec.loader is not None
+    spec.loader.exec_module(mod)
+    with pytest.raises(ValueError, match="cannot substitute"):
+        mod.run_standalone_trn2(32768, 8, compare_old=True, smoke_inputs_only=True)

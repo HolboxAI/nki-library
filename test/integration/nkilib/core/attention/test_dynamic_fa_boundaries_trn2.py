@@ -12,6 +12,8 @@ Covers:
 Run under pytest with NKI test orchestrator on Trn2, or standalone via vLLM-Neuron + libtorch_neuronx_lite:
   COVEX_NKILIB_FA_TILE_SIZE=2048 python test_dynamic_fa_boundaries_trn2.py --s-ctx 16384
 Add --compare-old to confirm the old `mcl >> 1` shift fails the needle test.
+Use --smoke-inputs-only to check input transfers on a Neuron device without compiling
+or executing the attention kernel. This does not satisfy the boundary proof gate.
 """
 
 from __future__ import annotations
@@ -207,8 +209,12 @@ def test_dynamic_fa_boundaries_32k_cache(test_manager, platform_target, mcl: int
     _run_case_via_orchestrator(test_manager, platform_target, s_ctx=32768, batch=batch, mcl=mcl)
 
 
-def run_standalone_trn2(s_ctx: int, batch: int, compare_old: bool = False) -> None:
+def run_standalone_trn2(
+    s_ctx: int, batch: int, compare_old: bool = False, smoke_inputs_only: bool = False
+) -> None:
     """Direct Trn2 execution via vllm_neuron attention_decode + Neuron graph capture."""
+    if compare_old and smoke_inputs_only:
+        raise ValueError("Input smoke testing cannot substitute for --compare-old boundary proof")
     os.environ.setdefault("NEURON_LOGICAL_NC_CONFIG", "2")
     os.environ.setdefault("NEURON_RT_NUM_CORES", "1")
     import libtorch_neuronx_lite  # noqa: F401  # registers neuron device + compiler backend
@@ -286,11 +292,13 @@ def run_standalone_trn2(s_ctx: int, batch: int, compare_old: bool = False) -> No
 
     w_qkv_np = rng.normal(0, 0.05, size=(H, (q_heads + 2) * d_head)).astype(np.float32)
     w_out_np = rng.normal(0, 0.05, size=(q_heads * d_head, H)).astype(np.float32)
-    w_qkv_t = torch.tensor(w_qkv_np, dtype=torch.bfloat16, device=dev)
-    w_out_t = torch.tensor(w_out_np, dtype=torch.bfloat16, device=dev)
-    cos_t = torch.ones((d_head // 2, batch, s_active), dtype=torch.bfloat16, device=dev)
-    sin_t = torch.zeros((d_head // 2, batch, s_active), dtype=torch.bfloat16, device=dev)
-    bt_t = torch.tensor(shuffled_bt, dtype=torch.int32, device=dev)
+    # Neuron's host-to-device copy requires matching source/destination dtypes.
+    # Finish dtype conversion on CPU before transferring any input to the device.
+    w_qkv_t = torch.from_numpy(w_qkv_np).to(dtype=torch.bfloat16).to(dev)
+    w_out_t = torch.from_numpy(w_out_np).to(dtype=torch.bfloat16).to(dev)
+    cos_t = torch.ones((d_head // 2, batch, s_active), dtype=torch.bfloat16, device="cpu").to(dev)
+    sin_t = torch.zeros((d_head // 2, batch, s_active), dtype=torch.bfloat16, device="cpu").to(dev)
+    bt_t = torch.from_numpy(shuffled_bt).to(dtype=torch.int32).to(dev)
 
     tested_bug_boundaries = 0
     unaffected_checked = 0
@@ -298,9 +306,10 @@ def run_standalone_trn2(s_ctx: int, batch: int, compare_old: bool = False) -> No
         k_np = k_cache_np.copy()
         v_np = v_cache_np.copy()
         x_np = rng.normal(0, 0.25, size=(batch, s_active, H)).astype(np.float32)
-        x_t = torch.tensor(x_np, dtype=torch.bfloat16, device=dev)
+        x_t = torch.from_numpy(x_np).to(dtype=torch.bfloat16).to(dev)
         pos_vals = _active_lengths_for_batch(batch, mcl, s_active)
-        pos_t = torch.tensor([[float(v - 1)] for v in pos_vals], dtype=torch.float32, device=dev)
+        pos_np = np.array([[float(v - 1)] for v in pos_vals], dtype=np.float32)
+        pos_t = torch.from_numpy(pos_np).to(dtype=torch.float32).to(dev)
         omitted_pos = max(0, mcl - 2)
         q_target = x_np[0, 0] @ w_qkv_np[:, :d_head]
         w_out_head0 = w_out_np[:d_head, :]
@@ -314,9 +323,31 @@ def run_standalone_trn2(s_ctx: int, batch: int, compare_old: bool = False) -> No
             w_out_head0=w_out_head0,
         )
 
-        k_t = torch.tensor(k_np, dtype=torch.bfloat16, device=dev)
-        v_t = torch.tensor(v_np, dtype=torch.bfloat16, device=dev)
-        mcl_t = torch.tensor([mcl], dtype=torch.int32, device=dev)
+        k_t = torch.from_numpy(k_np).to(dtype=torch.bfloat16).to(dev)
+        v_t = torch.from_numpy(v_np).to(dtype=torch.bfloat16).to(dev)
+        mcl_t = torch.tensor([mcl], dtype=torch.int32, device="cpu").to(dev)
+
+        if smoke_inputs_only:
+            inputs = (
+                ("W_qkv", w_qkv_t, w_qkv_np),
+                ("W_out", w_out_t, w_out_np),
+                ("cos", cos_t, np.ones((d_head // 2, batch, s_active), dtype=np.float32)),
+                ("sin", sin_t, np.zeros((d_head // 2, batch, s_active), dtype=np.float32)),
+                ("active_blocks_table", bt_t, shuffled_bt),
+                ("X", x_t, x_np),
+                ("pos_ids", pos_t, pos_np),
+                ("K_cache", k_t, k_np),
+                ("V_cache", v_t, v_np),
+                ("max_context_len", mcl_t, np.array([mcl], dtype=np.int32)),
+            )
+            for name, tensor, source in inputs:
+                expected = torch.from_numpy(source).to(dtype=tensor.dtype)
+                actual = tensor.cpu()
+                if not torch.equal(actual, expected):
+                    raise AssertionError(f"Input transfer round-trip mismatch: {name}")
+                print(f"  input={name} shape={tuple(tensor.shape)} dtype={tensor.dtype} round_trip=PASS")
+            print("[trn2-input-smoke] PASS inputs=10; attention kernel not compiled or executed")
+            return
 
         with torch.no_grad():
             out_static = run_static(x_t, w_qkv_t, w_out_t, cos_t, sin_t, bt_t, k_t, v_t, pos_t)
@@ -349,6 +380,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--s-ctx", type=int, default=16384)
     parser.add_argument("--batch", type=int, default=8)
-    parser.add_argument("--compare-old", action="store_true", help="Assert old (726c501) checkout misses needle at boundaries")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--compare-old", action="store_true", help="Assert old (726c501) checkout misses needle at boundaries")
+    mode.add_argument("--smoke-inputs-only", action="store_true", help="Check input transfers only; does not prove kernel correctness")
     args = parser.parse_args()
-    run_standalone_trn2(args.s_ctx, args.batch, compare_old=args.compare_old)
+    run_standalone_trn2(
+        args.s_ctx, args.batch, compare_old=args.compare_old, smoke_inputs_only=args.smoke_inputs_only
+    )
