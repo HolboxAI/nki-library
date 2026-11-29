@@ -24,6 +24,7 @@ from dataclasses import replace
 import math
 import os
 import random
+import socket
 
 import numpy as np
 import pytest
@@ -209,14 +210,29 @@ def test_dynamic_fa_boundaries_32k_cache(test_manager, platform_target, mcl: int
     _run_case_via_orchestrator(test_manager, platform_target, s_ctx=32768, batch=batch, mcl=mcl)
 
 
+def configure_standalone_runtime() -> None:
+    """Bootstrap collectives even for a single logical core (two LNC2 programs).
+
+    This standalone path bypasses the serving worker's runtime initialization.
+    Set the rendezvous before importing the backend or creating device tensors;
+    LNC2 kernels can contain collective operations without a TP process group.
+    """
+    os.environ.setdefault("NEURON_LOGICAL_NC_CONFIG", "2")
+    os.environ.setdefault("NEURON_RT_NUM_CORES", "1")
+    if not os.environ.get("NEURON_RT_ROOT_COMM_ID"):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            listener.bind(("127.0.0.1", 0))
+            port = listener.getsockname()[1]
+        os.environ["NEURON_RT_ROOT_COMM_ID"] = f"127.0.0.1:{port}"
+
+
 def run_standalone_trn2(
     s_ctx: int, batch: int, compare_old: bool = False, smoke_inputs_only: bool = False
 ) -> None:
     """Direct Trn2 execution via vllm_neuron attention_decode + Neuron graph capture."""
     if compare_old and smoke_inputs_only:
         raise ValueError("Input smoke testing cannot substitute for --compare-old boundary proof")
-    os.environ.setdefault("NEURON_LOGICAL_NC_CONFIG", "2")
-    os.environ.setdefault("NEURON_RT_NUM_CORES", "1")
+    configure_standalone_runtime()
     import libtorch_neuronx_lite  # noqa: F401  # registers neuron device + compiler backend
     import torch
     try:

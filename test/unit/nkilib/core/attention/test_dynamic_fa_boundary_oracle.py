@@ -309,3 +309,26 @@ def test_input_smoke_cannot_satisfy_old_kernel_boundary_gate():
     spec.loader.exec_module(mod)
     with pytest.raises(ValueError, match="cannot substitute"):
         mod.run_standalone_trn2(32768, 8, compare_old=True, smoke_inputs_only=True)
+
+
+def test_standalone_runtime_bootstraps_collectives_before_backend_import(monkeypatch):
+    trn2_path = NKI_ROOT / "test" / "integration" / "nkilib" / "core" / "attention" / "test_dynamic_fa_boundaries_trn2.py"
+    spec = importlib.util.spec_from_file_location("trn2_boundaries", trn2_path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec is not None and spec.loader is not None
+    spec.loader.exec_module(mod)
+    for key in ("NEURON_RT_ROOT_COMM_ID", "NEURON_LOGICAL_NC_CONFIG", "NEURON_RT_NUM_CORES"):
+        monkeypatch.delenv(key, raising=False)
+    mod.configure_standalone_runtime()
+    host, port = os.environ["NEURON_RT_ROOT_COMM_ID"].split(":")
+    assert host == "127.0.0.1" and 0 < int(port) < 65536
+    assert os.environ["NEURON_LOGICAL_NC_CONFIG"] == "2"
+    assert os.environ["NEURON_RT_NUM_CORES"] == "1"
+    monkeypatch.setenv("NEURON_RT_ROOT_COMM_ID", "127.0.0.1:61234")
+    mod.configure_standalone_runtime()
+    assert os.environ["NEURON_RT_ROOT_COMM_ID"] == "127.0.0.1:61234"
+    tree = ast.parse(trn2_path.read_text())
+    standalone = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "run_standalone_trn2")
+    bootstrap = next(node.lineno for node in ast.walk(standalone) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "configure_standalone_runtime")
+    backend_import = next(node.lineno for node in ast.walk(standalone) if isinstance(node, ast.Import) and any(alias.name == "libtorch_neuronx_lite" for alias in node.names))
+    assert bootstrap < backend_import
